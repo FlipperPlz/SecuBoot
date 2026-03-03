@@ -1,0 +1,16 @@
+[Unit]
+Description=SecuBoot Persistence Sync
+DefaultDependencies=no
+After=boot.mount
+Before=umount.target shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=/usr/bin/secuboot-sync
+TimeoutStopSec=300
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

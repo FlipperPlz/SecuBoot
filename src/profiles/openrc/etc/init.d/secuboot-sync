@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+
+description="SecuBoot Persistence Sync"
+
+depend() {
+    after localmount bootmount
+    keyword -stop
+}
+
+start() {
+    return 0
+}
+
+stop() {
+    ebegin "Syncing SecuBoot persistence"
+    if [ -x /usr/bin/secuboot-sync ]; then
+        /usr/bin/secuboot-sync
+    else
+        eerror "/usr/bin/secuboot-sync not found!"
+        return 1
+    fi
+    eend $?
+}

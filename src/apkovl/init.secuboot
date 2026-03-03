@@ -1,0 +1,134 @@
+#!/bin/sh
+
+. /etc/secuboot/config.sh
+[ "$SB_VERBOSE" = "y" ] && set -x
+
+log()  { echo "[ init ] $*"; }
+
+warn() { echo "[ WARN ] $*" >&2; }
+
+drop_shell() {
+  if ! [ "$SB_RESCUE" = "yes" ]; then
+    warn "Rescue shell disabled (set SB_RESCUE=yes to enable)."
+    warn "Reason: ${1:-unknown error}"
+    reboot -f 2>/dev/null || poweroff -f 2>/dev/null || exit 1
+  fi
+
+  warn "=== DROPPING TO RESCUE SHELL ==="
+  warn "Reason: ${1:-unknown error}"
+  warn "Type 'exit' to attempt reboot, or debug and reboot manually."
+
+  [ -c /dev/console ] && exec /bin/sh </dev/console >/dev/console 2>/dev/console
+  exec /bin/sh
+}
+
+require() {
+    "$@" || drop_shell "command failed: $*"
+}
+
+log "=== $SB_TITLE $SB_VERSION ==="
+
+log "Mounting VFS..."
+require mount -t proc     proc     /proc
+require mount -t sysfs    sysfs    /sysfs
+require mount -t devtmpfs devtmpfs /dev
+require mount -t devpts   devpts   /dev/pts -o gid=5,mode=620
+require mount -t tmpfs    tmpfs    /dev/shm
+require mount -t tmpfs    tmpfs    /tmp
+require mount -t tmpfs    tmpfs    /run
+
+mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || \
+  mount -t cgroup none /sys/fs/cgroup 2>/dev/null || \
+  true
+
+log "Starting mdev..."
+echo /sbin/mdev > /proc/sys/kernel/hotplug
+mdev -s
+
+log "Loading modules..."
+require modprobe loop
+require modprobe vfat
+[ "$SB_EXT4" = "yes" ] && require modprobe ext4
+
+log "Searching for media containing $SB_EMBEDDED..."
+found_img=""
+apkovl_dir="$SB_ISO_NAME.$SB_HOSTNAME.apkovl.tar.gz"
+#TODO
+for dev in $(blkid -o device); do
+  mkdir -p /mnt/search
+  mount -r "$dev" /mnt/search 2>/dev/null || continue
+  
+  if [ -f "/mnt/search/$apkovl_dir/$SB_EMBEDDED" ]; then
+    log "Found $SB_EMBEDDED on $dev at $apkovl_dir"
+    cp "/mnt/search/$apkovl_dir/$SB_EMBEDDED" "/tmp/$SB_EMBEDDED"
+    found_img="/tmp/$SB_EMBEDDED"
+    umount /mnt/search
+    break
+  elif [ -f "/mnt/search/$SB_EMBEDDED" ]; then
+    log "Found $SB_EMBEDDED on $dev"
+    cp "/mnt/search/$SB_EMBEDDED" "/tmp/$SB_EMBEDDED"
+    found_img="/tmp/$SB_EMBEDDED"
+    umount /mnt/search
+    break
+  fi
+  umount /mnt/search
+done
+
+if [ -z "$found_img" ]; then
+  drop_shell "could not find encrypted image $SB_EMBEDDED on any media"
+fi
+
+log "Decrypting image with GPG..."
+gpg $SB_GPG_OPTS --output /tmp/boot.img --decrypt "$found_img" \
+  || drop_shell "GPG decryption failed"
+shred -uz -n 5 "$found_img"
+
+log "Mounting decrypted payload..."
+require losetup /dev/loop0 /tmp/boot.img
+mkdir -p /mnt/payload
+
+if [ "$SB_EXT4" = "yes" ]; then
+  mount -t ext4 /dev/loop0 /mnt/payload 2>/dev/null \
+    || mount -t vfat /dev/loop0 /mnt/payload \
+    || drop_shell "failed to mount payload (ext4 or vfat)"
+else
+  mount -t vfat /dev/loop0 /mnt/payload \
+    || drop_shell "failed to mount payload (vfat)"
+fi
+
+log "Locating EFI System Partition..."
+esp=$(blkid -t TYPE=vfat -o device | head -1)
+[ -z "$esp" ] && drop_shell "no ESP (vfat) partition found"
+mkdir -p /mnt/esp
+must mount "$esp" /mnt/esp
+
+log "Copying EFI files to ESP..."
+
+if [ -d /mnt/payload/EFI ]; then
+  cp -r /mnt/payload/EFI /mnt/esp/ \
+    || drop_shell "failed to copy /EFI to ESP"
+else
+  umount /mnt/payload; losetup -d /dev/loop0
+  drop_shell "no /EFI directory in payload"
+fi
+
+sync
+umount /mnt/payload
+losetup -d /dev/loop0
+
+log "Creating one-time UEFI entry..."
+disk="${esp%[0-9]*}"
+part="${esp##*[!0-9]}"
+efibootmgr -c -L "SecuBoot-Phase" -d "$disk" -p "$part" \
+  -l '\EFI\BOOT\BOOTX64.EFI' \
+  || drop_shell "efibootmgr failed to create entry"
+bootnum=$(efibootmgr | grep 'SecuBoot-Phase' \
+  | cut -d' ' -f1 | tr -d '*' | sed 's/Boot//')
+efibootmgr --bootnext "$bootnum" \
+  || drop_shell "efibootmgr failed to set BootNext"
+
+umount /mnt/esp
+
+log "All done — rebooting into real system..."
+sleep 1
+reboot -f
